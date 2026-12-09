@@ -24,12 +24,11 @@ chinese-trad-music-lm/
 
 ## 快速开始（Colab Pro 端到端流程）
 
-### 方式 A：通过 GitHub 一键同步（推荐）
-1. 将本仓库推送到你的 GitHub（公开或私有仓库均可）。
-2. 在 Google Colab 中直接打开 `notebooks/01_data_prep.ipynb`，在第 2 个代码格填入 `REPO_URL = 'https://github.com/<你的用户名>/chinese-trad-music-lm.git'`，运行全部单元格即可自动克隆代码到 Google Drive 的 `MyDrive/zh_music_lm/repo` 并完成数据构建。
-3. 依次在 Colab Pro（选择 **L4** 或 **A100** GPU）运行：
-   - `notebooks/02_train_colab.ipynb`（LoRA 微调 + 每 200 步自动存盘续训 + 训练后量化评测）
-   - `notebooks/03_infer_and_render.ipynb`（5 组经典风格试听 + Gradio 交互式创作界面）
+### 方式 A：在 Google Colab 一键直达运行（推荐）
+直接点击下方链接在 Colab 打开，无需手动上传代码（已自动配置 `REPO_URL` 同步到 Google Drive）：
+1. **数据准备（CPU 即可）**：[Open 01_data_prep.ipynb in Colab](https://colab.research.google.com/github/Akikonata/chinese-trad-music-lm/blob/main/notebooks/01_data_prep.ipynb)
+2. **LoRA 微调（选择 L4 / A100 GPU）**：[Open 02_train_colab.ipynb in Colab](https://colab.research.google.com/github/Akikonata/chinese-trad-music-lm/blob/main/notebooks/02_train_colab.ipynb)
+3. **推理与民乐渲染（Gradio 试听）**：[Open 03_infer_and_render.ipynb in Colab](https://colab.research.google.com/github/Akikonata/chinese-trad-music-lm/blob/main/notebooks/03_infer_and_render.ipynb)
 
 ### 方式 B：直接上传到 Google Drive
 1. 将整个 `chinese-trad-music-lm` 目录上传至 Google Drive 的 `MyDrive/zh_music_lm/repo`。
