@@ -85,7 +85,7 @@ REGION_INSTRUMENTS: Dict[str, List[str]] = {
 
 
 def extract_kern_metadata(krn_path: Path) -> Dict[str, str]:
-    """Extract region (!!!ARE:) and title (!!!OTL:) from a Humdrum **kern file."""
+    """Extract region and title from Humdrum **kern (!!!ARE:/!!!OTL:) or ABC (O:/T:) files."""
     meta = {"title": krn_path.stem, "region_raw": "", "region_zh": "中国传统民间"}
     try:
         raw_text = krn_path.read_text(encoding="utf-8", errors="ignore")
@@ -93,22 +93,51 @@ def extract_kern_metadata(krn_path: Path) -> Dict[str, str]:
         return meta
 
     for line in raw_text.splitlines():
-        if line.startswith("!!!OTL"):
+        if line.startswith("!!!OTL") or line.startswith("T:"):
             parts = line.split(":", 1)
             if len(parts) == 2 and parts[1].strip():
                 meta["title"] = parts[1].strip()
-        elif line.startswith("!!!ARE"):
+        elif line.startswith("!!!ARE") or line.startswith("O:"):
             parts = line.split(":", 1)
             if len(parts) == 2 and parts[1].strip():
                 meta["region_raw"] = parts[1].strip()
 
-    # Infer Chinese region from ARE header + file path
+    # Infer Chinese region from ARE/O header + file path
     combined = f"{meta['region_raw']} {str(krn_path)}".lower()
     for kw, zh_name in REGION_KEYWORD_MAP:
         if kw in combined:
             meta["region_zh"] = zh_name
             break
     return meta
+
+
+def export_music21_essen_china(output_dir: Path) -> int:
+    """Split music21's built-in Essen Chinese folk song ABC files into single-tune .abc files.
+
+    Uses `essenFolksong/han1.abc` and `han2.abc` (~1,224 authentic Chinese folk tunes),
+    which are bundled directly inside `music21` with zero external network dependency.
+    """
+    from music21 import corpus
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    written = 0
+    for corpus_path in sorted(corpus.getComposer("essenFolksong")):
+        if not corpus_path.name.lower().startswith(("han", "shanx", "natmn")):
+            continue
+        raw = corpus_path.read_text(encoding="utf-8", errors="ignore")
+        # Split multi-tune ABC file on X: headers
+        blocks = re.split(r"(?m)^(?=X:\s*\d+)", raw)
+        stem = corpus_path.stem
+        for block in blocks:
+            block = block.strip()
+            if not block.startswith("X:"):
+                continue
+            m = re.match(r"X:\s*(\d+)", block)
+            tune_id = m.group(1) if m else str(written + 1)
+            out_file = output_dir / f"{stem}_{int(tune_id):04d}.abc"
+            out_file.write_text(block + "\n", encoding="utf-8")
+            written += 1
+    return written
 
 
 def suggest_instrument(region_zh: str, mood: str, rng: random.Random) -> str:
@@ -168,7 +197,7 @@ def iter_symbolic_files(input_dirs: Iterable[Path]) -> List[Path]:
 def parse_symbolic_file(file_path: Path) -> Tuple[Optional[stream.Stream], Dict[str, str]]:
     """Parse a single symbolic file into a music21 stream plus metadata."""
     meta = {"title": file_path.stem, "region_zh": "中国传统民间", "region_raw": ""}
-    if file_path.suffix.lower() == ".krn":
+    if file_path.suffix.lower() in {".krn", ".abc"}:
         meta = extract_kern_metadata(file_path)
     try:
         parsed = converter.parse(str(file_path))
