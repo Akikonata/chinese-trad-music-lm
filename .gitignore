@@ -1,0 +1,40 @@
+# Python & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.benchmarks/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Data, checkpoints, models, audio artifacts
+data/
+checkpoints/
+extra_scores/
+generated_audio/
+soundfonts/
+*.jsonl
+*.sf2
+*.wav
+*.mp3
+*.mid
+*.midi
+*.safetensors
+*.bin
+*.pt
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/
