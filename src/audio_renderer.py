@@ -293,6 +293,22 @@ def _apply_chinese_acoustic_eq(audio: np.ndarray, sr: int = 44100) -> np.ndarray
     return _filt_1d(audio)
 
 
+def _feedback_comb(audio: np.ndarray, delay: int, decay: float) -> np.ndarray:
+    """Compute y[n] = x[n] + decay*y[n-delay] in linear time.
+
+    Each column is one delay phase. Filtering down the columns avoids a dense
+    denominator with thousands of zeros in scipy's direct-form filter.
+    """
+    if not len(audio):
+        return np.zeros_like(audio, dtype=np.float32)
+    padding = (-len(audio)) % delay
+    padded = np.pad(audio, [(0, padding)] + [(0, 0)] * (audio.ndim - 1))
+    phases = padded.reshape((-1, delay) + audio.shape[1:])
+    filtered = lfilter(np.array([1.0], dtype=np.float32),
+                       np.array([1.0, -decay], dtype=np.float32), phases, axis=0)
+    return filtered.reshape(padded.shape)[:len(audio)].astype(np.float32)
+
+
 def _apply_simple_hall_reverb(audio: np.ndarray, sr: int = 44100, wet: float = 0.22) -> np.ndarray:
     """Apply a lightweight multi-tap hall reverb using feedback comb filters."""
     delays_ms = [29.7, 37.1, 41.1, 43.7]
@@ -301,15 +317,7 @@ def _apply_simple_hall_reverb(audio: np.ndarray, sr: int = 44100, wet: float = 0
 
     for d_ms, decay in zip(delays_ms, decays):
         delay_samples = max(1, int(sr * d_ms / 1000.0))
-        a = np.zeros(delay_samples + 1, dtype=np.float32)
-        a[0] = 1.0
-        a[-1] = -decay
-        b = np.array([1.0], dtype=np.float32)
-        if audio.ndim == 2:
-            for ch in range(audio.shape[1]):
-                reverb_acc[:, ch] += lfilter(b, a, audio[:, ch]).astype(np.float32)
-        else:
-            reverb_acc += lfilter(b, a, audio).astype(np.float32)
+        reverb_acc += _feedback_comb(audio, delay_samples, decay)
 
     reverb_acc /= len(delays_ms)
     mixed = (1.0 - wet) * audio + wet * reverb_acc

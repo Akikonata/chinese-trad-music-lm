@@ -94,3 +94,16 @@ def test_strict_render_rejects_missing_soundfont(tmp_path, monkeypatch):
     abc = 'X:1\nM:4/4\nL:1/8\nK:C\nC2 D2 E2 G2 | C8 |]'
     with pytest.raises(RuntimeError, match='Dedicated SF2'):
         render_abc_to_audio(abc, tmp_path, require_dedicated=True)
+
+
+@pytest.mark.parametrize('shape', [(7,), (5003,), (5003, 2)])
+def test_fast_reverb_matches_dense_feedback_filter(shape):
+    import numpy as np
+    from scipy.signal import lfilter
+    from src.audio_renderer import _feedback_comb
+    audio = np.random.default_rng(42).normal(size=shape).astype(np.float32)
+    delay, decay = 1309, 0.68
+    denominator = np.zeros(delay + 1, dtype=np.float32)
+    denominator[0], denominator[-1] = 1, -decay
+    expected = lfilter(np.array([1], dtype=np.float32), denominator, audio, axis=0)
+    np.testing.assert_allclose(_feedback_comb(audio, delay, decay), expected, atol=1e-6)
