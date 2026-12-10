@@ -30,7 +30,7 @@ from src.music_theory_zh import (
     analyze_chinese_mode,
     validate_abc,
 )
-from src.soundfont_manager import resolve_instrument_soundfont
+from src.soundfont_manager import resolve_instrument_soundfont, select_soundfont_preset
 
 try:
     import mido
@@ -343,6 +343,8 @@ def _render_single_track_fluidsynth(
     cmd = [
         fluidsynth_bin,
         "-ni",
+        "-o",
+        "synth.midi-bank-select=gs",
         "-g",
         "0.75",
         "-F",
@@ -353,7 +355,44 @@ def _render_single_track_fluidsynth(
         str(midi_path),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
-    return res.returncode == 0 and wav_path.exists() and wav_path.stat().st_size > 1024
+    if res.returncode != 0 or not wav_path.exists() or wav_path.stat().st_size <= 1024:
+        return False
+    _, audio = _to_stereo_float32(wav_path)
+    return bool(audio.size and np.isfinite(audio).all() and np.max(np.abs(audio)) > 1e-5)
+
+
+def _midi_for_soundfont(midi_path: Path, output_path: Path, sf2_path: Path) -> Path:
+    """Select the real SF2 preset without changing the GM/DAW export MIDI."""
+    import mido
+
+    bank, program, _ = select_soundfont_preset(sf2_path)
+    midi = mido.MidiFile(str(midi_path))
+    channels = sorted({msg.channel for track in midi.tracks for msg in track
+                       if msg.type == "note_on" and msg.velocity > 0})
+    setup = mido.MidiTrack()
+    for channel in channels:
+        setup.extend([
+            mido.Message("control_change", channel=channel, control=0, value=bank),
+            mido.Message("control_change", channel=channel, control=32, value=0),
+            mido.Message("program_change", channel=channel, program=program),
+        ])
+    for track in midi.tracks:
+        rewritten = mido.MidiTrack()
+        pending_time = 0
+        for msg in track:
+            if msg.type == "program_change" or (msg.type == "control_change" and msg.control in (0, 32)):
+                pending_time += msg.time
+                continue
+            rewritten.append(msg.copy(time=msg.time + pending_time))
+            pending_time = 0
+        if pending_time:
+            rewritten.append(mido.MetaMessage("end_of_track", time=pending_time))
+        track[:] = rewritten
+    # One setup track ensures bank selection precedes notes on every channel.
+    midi.type = 1
+    midi.tracks.insert(0, setup)
+    midi.save(str(output_path))
+    return output_path
 
 
 def _karplus_strong_pluck(freq: float, dur_sec: float, sr: int = 44100, decay: float = 0.996) -> np.ndarray:
@@ -421,6 +460,7 @@ def render_abc_to_audio(
     add_reverb: bool = True,
     use_expression: bool = True,
     sample_rate: int = 44100,
+    require_dedicated: bool = False,
 ) -> Dict:
     """Full V2 pipeline: ABC -> expressive per-track MIDI -> dedicated Chinese SF2 WAV mix."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -443,6 +483,11 @@ def render_abc_to_audio(
         "古筝", soundfont_dir=soundfont_dir, fallback_gm_sf2=gm_fallback_sf2
     )
 
+    if require_dedicated and (not fluidsynth_bin or not lead_is_dedicated or
+                              (accomp_part is not None and not acc_is_dedicated)):
+        raise RuntimeError(f"Dedicated SF2 rendering unavailable for {lead_instrument}; "
+                           f"check FluidSynth and soundfont_dir={soundfont_dir}")
+
     backend = "fallback_karplus_strong"
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -452,7 +497,7 @@ def render_abc_to_audio(
         s_lead.insert(0.0, lead_part)
         s_lead.write("midi", fp=str(raw_lead_mid))
 
-        # 1) Create expressive lead MIDI (one for GM/DAW export, one with program=0 if dedicated SF2)
+        # 1) Create GM MIDI for DAW export; choose the SF2 preset separately.
         if use_expression and HAS_MIDO_EXPRESSION:
             lead_export_mid = enhance_midi_with_chinese_expression(
                 raw_lead_mid,
@@ -462,14 +507,7 @@ def render_abc_to_audio(
                 is_accompaniment=False,
                 program_override=None,
             )
-            lead_render_mid = enhance_midi_with_chinese_expression(
-                raw_lead_mid,
-                tmp_dir / "lead_render.mid",
-                instrument=lead_instrument,
-                pentatonic_pcs=pentatonic_pcs,
-                is_accompaniment=False,
-                program_override=0 if lead_is_dedicated else None,
-            )
+            lead_render_mid = lead_export_mid
         else:
             lead_export_mid = raw_lead_mid
             lead_render_mid = raw_lead_mid
@@ -491,20 +529,19 @@ def render_abc_to_audio(
                     is_accompaniment=True,
                     program_override=None,
                 )
-                acc_render_mid = enhance_midi_with_chinese_expression(
-                    raw_acc_mid,
-                    tmp_dir / "acc_render.mid",
-                    instrument="古筝",
-                    pentatonic_pcs=pentatonic_pcs,
-                    is_accompaniment=True,
-                    program_override=0 if acc_is_dedicated else None,
-                )
+                acc_render_mid = acc_export_mid
             else:
                 acc_export_mid = raw_acc_mid
                 acc_render_mid = raw_acc_mid
 
         # Save combined expressive MIDI for user download / DAW import
         _merge_midi_files(lead_export_mid, acc_export_mid, midi_path)
+
+        # Apply actual bank/program even when expression is disabled.
+        if lead_is_dedicated:
+            lead_render_mid = _midi_for_soundfont(lead_export_mid, tmp_dir / "lead_sf2.mid", lead_sf2)
+        if acc_is_dedicated and acc_export_mid is not None:
+            acc_render_mid = _midi_for_soundfont(acc_export_mid, tmp_dir / "acc_sf2.mid", acc_sf2)
 
         # 3) Per-track FluidSynth rendering & stereo acoustic mixing
         if fluidsynth_bin and lead_sf2 is not None:
@@ -526,6 +563,8 @@ def render_abc_to_audio(
                     acc_ok = _render_single_track_fluidsynth(
                         fluidsynth_bin, acc_render_mid, acc_sf2, acc_wav, sample_rate=sr
                     )
+                    if require_dedicated and not acc_ok:
+                        raise RuntimeError(f"Accompaniment SF2 failed or rendered silence: {acc_sf2}")
                     if acc_ok:
                         _, acc_audio = _to_stereo_float32(acc_wav)
                         acc_peak = float(np.max(np.abs(acc_audio))) + 1e-6
@@ -552,6 +591,8 @@ def render_abc_to_audio(
                 expr_tag = "+expr" if (use_expression and HAS_MIDO_EXPRESSION) else ""
                 backend = f"fluidsynth:{'+'.join(sf2_used)}{expr_tag}"
             else:
+                if require_dedicated:
+                    raise RuntimeError(f"Lead SF2 failed or rendered silence: {lead_sf2}")
                 _fallback_synthesize_score_wav(abc_text, wav_path, sr=sample_rate)
         else:
             _fallback_synthesize_score_wav(abc_text, wav_path, sr=sample_rate)

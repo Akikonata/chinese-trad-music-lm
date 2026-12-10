@@ -41,13 +41,24 @@ chinese-trad-music-lm/
 
 ## 民乐 SoundFont (SF2) 配置说明
 
-渲染脚本支持以下优先级自动查找音色库：
-1. 你在 Google Drive 放入的专用民乐 SF2（推荐免费开源的 **DSK Asian DreamZ SF2**，含古筝、琵琶、二胡、竹笛、阮等音色，放到 `MyDrive/zh_music_lm/soundfonts/dsk_asian_dreamz.sf2`）
-2. 系统/Colab 默认安装的 `FluidR3_GM.sf2` 或 `GeneralUser GS`（`apt-get install fluidsynth fluid-soundfont-gm`）
+专用文件优先从 `MyDrive/zh_music_lm/soundfonts/` 读取，缺失时才尝试源站下载。Colab IP 遇到 `HTTP 403` 时，在本地浏览器通过可用的网络连接下载以下文件，上传到这个 Drive 目录，然后重跑音色检查格。已有有效缓存不会再次联网。
+
+| 文件 | 来源与署名 | 实测 Bank / Program（0 起算） |
+| --- | --- | --- |
+| `OLPC_Guzheng.sf2` | [Mr Fuzzywump；采样 Lisa Lim](https://musical-artifacts.com/artifacts/3077)，页面标注 CC Attribution 3.0 | 1 / 107 |
+| `MFA_Pipa.sf2` | [Mr Fuzzywump](https://musical-artifacts.com/artifacts/3060)，页面标注 CC Attribution 3.0 | 32 / 105 |
+| `PattingtheStar_Qudi.sf2` | [pattingthestar、Yingchun Soul](https://musical-artifacts.com/artifacts/8028)，页面标注 CC0 | 0 / 0 |
+| `Voice_Erhu.sf2` | [Simone Piervergili](https://musical-artifacts.com/artifacts/9168)，页面标注 Public Domain | 0 / 0 |
+
+**Voice Erhu 是作者用人声模仿二胡的音色，并非真实二胡录音采样。** 唢呐未配备专用 SF2，继续使用 GM 音色。库文件未纳入 Git 仓库，使用时保留来源署名。
+
+渲染器从 SF2 的预置表读取实际 Bank/Program，关闭演奏技法时同样生效；导出的 MIDI 保留 GM 编号，方便导入 DAW。通用备选为系统安装的 `FluidR3_GM.sf2` / `GeneralUser GS`。非 GM 多音色库（如 Asian DreamZ）不能仅靠改文件名保证正确映射。
+
+Notebook 默认先检查全部四个文件，再用固定短句验收各音色的非静音输出，最后加载模型。音色验收使用 `require_dedicated=True`，失败时明确报错；一般创作仍允许 GM 备选。`+expr` 仅表示 MIDI 演奏技法已启用，具体音色看后端中的 SF2 文件名。下载器可通过 `source_urls={'dizi': 'https://...'}` 指定经核实的备用直链，不内置未经验证的镜像。
 
 ## 本地开发与测试
 
 ```bash
 pip install -r requirements.txt
-pytest tests/test_pipeline.py -v
+pytest tests -v
 ```
