@@ -1,42 +1,54 @@
-"""ABC -> MIDI -> Chinese Traditional Instrument Audio Renderer.
+"""ABC -> MIDI -> Chinese Traditional Instrument Audio Renderer (V2).
 
 Supports:
-1. Converting generated ABC notation to multi-track MIDI with Chinese instrument
-   GM / SoundFont program mapping.
-2. Optional lightweight pentatonic Guzheng (古筝) arpeggio + tonic/fifth drone
-   accompaniment to enrich monophonic melodies.
-3. Rendering via FluidSynth + SF2 (preferring DSK Asian DreamZ SF2, falling back
-   to FluidR3_GM / GeneralUser GS), plus a pure-NumPy Karplus-Strong plucked
-   string fallback synthesizer so local tests work even without FluidSynth.
+1. Converting generated ABC notation to expressive multi-track MIDI with
+   idiomatic Chinese instrument articulations (pitch-bend slides, vibrato,
+   bow/breath CC11 dynamics, Guzheng pentatonic glissando, Yaozhi/Lunzhi rolls).
+2. Per-track rendering via FluidSynth using dedicated open-source Chinese
+   SoundFonts (OLPC_Guzheng, MFA_Pipa, PattingtheStar_Qudi, Voice_Erhu) with
+   graceful fallback to FluidR3_GM / GeneralUser GS.
+3. Stereo acoustic mixing (gentle high-pass + warm wood-resonance roll-off +
+   multi-tap hall reverb + soft limiting), plus a pure-NumPy Karplus-Strong
+   fallback synthesizer when FluidSynth is unavailable.
 """
 
 from __future__ import annotations
 
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from music21 import instrument as m21_inst, meter, note, stream, tempo
 from scipy.io import wavfile
-from scipy.signal import lfilter
+from scipy.signal import butter, filtfilt, lfilter
 
 from src.music_theory_zh import (
     PENTATONIC_OFFSETS,
     analyze_chinese_mode,
     validate_abc,
 )
+from src.soundfont_manager import resolve_instrument_soundfont
 
-# General MIDI program numbers (0-indexed) approximating Chinese traditional instruments
+try:
+    import mido
+    from src.chinese_expression import enhance_midi_with_chinese_expression
+
+    HAS_MIDO_EXPRESSION = True
+except Exception:
+    HAS_MIDO_EXPRESSION = False
+
+# General MIDI program numbers (0-indexed) used when falling back to GM SoundFonts
 CHINESE_INSTRUMENT_GM: Dict[str, int] = {
     "竹笛": 77,    # Shakuhachi (airy bamboo flute)
     "笛子": 77,
     "箫": 75,      # Pan Flute / Xiao
     "葫芦丝": 75,
-    "古筝": 107,   # Koto (plucked zither, closest GM to Guzheng)
+    "古筝": 107,   # Koto (plucked zither)
     "古琴": 107,
-    "琵琶": 106,   # Shamisen (plucked lute, closest GM to Pipa)
+    "琵琶": 106,   # Shamisen (plucked lute)
     "扬琴": 15,    # Dulcimer
     "二胡": 110,   # Fiddle (bowed ethnic string)
     "板胡": 110,
@@ -57,7 +69,7 @@ DEFAULT_SF2_SEARCH_PATHS: List[str] = [
 
 
 def find_soundfont(explicit_sf2: Optional[str] = None) -> Optional[Path]:
-    """Locate an available .sf2 SoundFont file."""
+    """Locate an available general-purpose .sf2 SoundFont file."""
     if explicit_sf2:
         p = Path(explicit_sf2)
         if p.exists():
@@ -85,7 +97,7 @@ def _build_guzheng_accompaniment(
     if total_ql <= 0:
         return accomp
 
-    # Build a comfortable lower-mid pentatonic arpeggio pattern around C3-C4 (MIDI 48..64)
+    # Comfortable lower-mid pentatonic arpeggio around C3-C4 (MIDI 48..64)
     root_midi = 48 + tonic_pc
     if root_midi > 55:
         root_midi -= 12
@@ -101,7 +113,7 @@ def _build_guzheng_accompaniment(
                 found += 1
         return cur
 
-    # Gentle arpeggio notes: root, +2 pentatonic steps (approx 4th/5th), +4 steps (octave)
+    # Flowing 4-note pentatonic arpeggio: root, 4th/5th, octave, 4th/5th
     arp_pitches = [
         root_midi,
         next_penta_above(root_midi, 2),
@@ -124,38 +136,35 @@ def _build_guzheng_accompaniment(
     return accomp
 
 
-def abc_to_midi(
+def _extract_parts_from_abc(
     abc_text: str,
-    output_midi: Path,
     lead_instrument: str = "竹笛",
     add_accompaniment: bool = True,
     bpm_override: Optional[int] = None,
-) -> Tuple[Path, Dict]:
-    """Convert an ABC notation string into a multi-track Chinese traditional MIDI file."""
+) -> Tuple[stream.Part, Optional[stream.Part], Dict, int, str]:
+    """Parse ABC into clean lead Part, optional Guzheng accompaniment Part, and analysis."""
     is_valid, parsed, err = validate_abc(abc_text)
     if not is_valid or parsed is None:
         raise ValueError(f"Invalid ABC input: {err}")
 
     analysis = analyze_chinese_mode(parsed)
 
-    # Extract lead melody into a clean Part with target GM program
+    ts_elems = list(parsed.recurse().getElementsByClass(meter.TimeSignature))
+    ts_obj = ts_elems[0] if ts_elems else meter.TimeSignature("4/4")
+    ts_str = ts_obj.ratioString
+
+    mm_elems = list(parsed.recurse().getElementsByClass(tempo.MetronomeMark))
+    bpm = bpm_override or (int(round(mm_elems[0].number)) if (mm_elems and mm_elems[0].number) else 84)
+
     lead_part = stream.Part()
     gm_prog = CHINESE_INSTRUMENT_GM.get(lead_instrument, 77)
     inst_obj = m21_inst.Instrument()
     inst_obj.instrumentName = lead_instrument
     inst_obj.midiProgram = gm_prog
     lead_part.insert(0.0, inst_obj)
-
-    # Preserve meter & tempo
-    ts_elems = list(parsed.recurse().getElementsByClass(meter.TimeSignature))
-    ts_obj = ts_elems[0] if ts_elems else meter.TimeSignature("4/4")
-    lead_part.insert(0.0, meter.TimeSignature(ts_obj.ratioString))
-
-    mm_elems = list(parsed.recurse().getElementsByClass(tempo.MetronomeMark))
-    bpm = bpm_override or (int(round(mm_elems[0].number)) if (mm_elems and mm_elems[0].number) else 84)
+    lead_part.insert(0.0, meter.TimeSignature(ts_str))
     lead_part.insert(0.0, tempo.MetronomeMark(number=bpm))
 
-    # Copy notes with slight phrasing velocity contour
     src_part = parsed.parts[0] if (hasattr(parsed, "parts") and len(parsed.parts) > 0) else parsed
     for idx, elem in enumerate(src_part.recurse().notesAndRests):
         ql = float(elem.quarterLength)
@@ -163,15 +172,12 @@ def abc_to_midi(
             continue
         if isinstance(elem, note.Note):
             new_n = note.Note(elem.pitch, quarterLength=ql)
-            # Subtle expressive phrasing
             new_n.volume.velocity = min(105, max(72, 86 + (idx % 4 == 0) * 8))
             lead_part.append(new_n)
         elif isinstance(elem, note.Rest):
             lead_part.append(note.Rest(quarterLength=ql))
 
-    out_score = stream.Score()
-    out_score.insert(0.0, lead_part)
-
+    accomp_part: Optional[stream.Part] = None
     if add_accompaniment and lead_instrument != "古琴":
         bar_ql = float(ts_obj.barDuration.quarterLength)
         accomp_part = _build_guzheng_accompaniment(
@@ -180,11 +186,111 @@ def abc_to_midi(
             tonic_pc=analysis.tonic_pc,
             bar_ql=bar_ql,
         )
-        out_score.insert(0.0, accomp_part)
+        accomp_part.insert(0.0, meter.TimeSignature(ts_str))
+        accomp_part.insert(0.0, tempo.MetronomeMark(number=bpm))
 
+    return lead_part, accomp_part, analysis.to_dict(), bpm, ts_str
+
+
+def _merge_midi_files(lead_midi: Path, accomp_midi: Optional[Path], output_midi: Path) -> Path:
+    """Merge expressive single-track MIDIs into one multi-track MIDI for DAW/GarageBand export."""
+    if not HAS_MIDO_EXPRESSION or accomp_midi is None or not accomp_midi.exists():
+        shutil.copyfile(lead_midi, output_midi)
+        return output_midi
+
+    m_lead = mido.MidiFile(str(lead_midi))
+    m_acc = mido.MidiFile(str(accomp_midi))
+    merged = mido.MidiFile(ticks_per_beat=m_lead.ticks_per_beat)
+    for tr in m_lead.tracks:
+        merged.tracks.append(tr)
+    # Remap accompaniment channel to channel 1 so lead (ch 0) and accomp (ch 1) stay distinct
+    for tr in m_acc.tracks:
+        has_notes = any(msg.type == "note_on" for msg in tr)
+        if not has_notes:
+            continue
+        new_tr = mido.MidiTrack()
+        for msg in tr:
+            if hasattr(msg, "channel"):
+                new_tr.append(msg.copy(channel=1))
+            else:
+                new_tr.append(msg.copy())
+        merged.tracks.append(new_tr)
     output_midi.parent.mkdir(parents=True, exist_ok=True)
+    merged.save(str(output_midi))
+    return output_midi
+
+
+def abc_to_midi(
+    abc_text: str,
+    output_midi: Path,
+    lead_instrument: str = "竹笛",
+    add_accompaniment: bool = True,
+    bpm_override: Optional[int] = None,
+    use_expression: bool = True,
+) -> Tuple[Path, Dict]:
+    """Convert an ABC notation string into an expressive multi-track Chinese MIDI file."""
+    lead_part, accomp_part, analysis_dict, _, _ = _extract_parts_from_abc(
+        abc_text=abc_text,
+        lead_instrument=lead_instrument,
+        add_accompaniment=add_accompaniment,
+        bpm_override=bpm_override,
+    )
+    output_midi.parent.mkdir(parents=True, exist_ok=True)
+    pentatonic_pcs = sorted({(analysis_dict["gong_pc"] + off) % 12 for off in PENTATONIC_OFFSETS})
+
+    if use_expression and HAS_MIDO_EXPRESSION:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            raw_lead = tmp_dir / "lead_raw.mid"
+            exp_lead = tmp_dir / "lead_exp.mid"
+            s_lead = stream.Score()
+            s_lead.insert(0.0, lead_part)
+            s_lead.write("midi", fp=str(raw_lead))
+            enhance_midi_with_chinese_expression(
+                raw_lead, exp_lead, instrument=lead_instrument, pentatonic_pcs=pentatonic_pcs, is_accompaniment=False
+            )
+
+            exp_acc: Optional[Path] = None
+            if accomp_part is not None:
+                raw_acc = tmp_dir / "acc_raw.mid"
+                exp_acc = tmp_dir / "acc_exp.mid"
+                s_acc = stream.Score()
+                s_acc.insert(0.0, accomp_part)
+                s_acc.write("midi", fp=str(raw_acc))
+                enhance_midi_with_chinese_expression(
+                    raw_acc, exp_acc, instrument="古筝", pentatonic_pcs=pentatonic_pcs, is_accompaniment=True
+                )
+
+            _merge_midi_files(exp_lead, exp_acc, output_midi)
+        return output_midi, analysis_dict
+
+    out_score = stream.Score()
+    out_score.insert(0.0, lead_part)
+    if accomp_part is not None:
+        out_score.insert(0.0, accomp_part)
     out_score.write("midi", fp=str(output_midi))
-    return output_midi, analysis.to_dict()
+    return output_midi, analysis_dict
+
+
+def _apply_chinese_acoustic_eq(audio: np.ndarray, sr: int = 44100) -> np.ndarray:
+    """Apply gentle acoustic shaping: remove <75 Hz rumble and soften >8.5 kHz harshness."""
+    if len(audio) < 64:
+        return audio
+    nyq = 0.5 * sr
+    b_hp, a_hp = butter(2, min(75.0 / nyq, 0.9), btype="highpass")
+    b_lp, a_lp = butter(2, min(8500.0 / nyq, 0.95), btype="lowpass")
+
+    def _filt_1d(x: np.ndarray) -> np.ndarray:
+        y = filtfilt(b_hp, a_hp, x.astype(np.float64))
+        y = filtfilt(b_lp, a_lp, y)
+        return y.astype(np.float32)
+
+    if audio.ndim == 2:
+        out = np.zeros_like(audio, dtype=np.float32)
+        for ch in range(audio.shape[1]):
+            out[:, ch] = _filt_1d(audio[:, ch])
+        return out
+    return _filt_1d(audio)
 
 
 def _apply_simple_hall_reverb(audio: np.ndarray, sr: int = 44100, wet: float = 0.22) -> np.ndarray:
@@ -211,6 +317,45 @@ def _apply_simple_hall_reverb(audio: np.ndarray, sr: int = 44100, wet: float = 0
     return (mixed / peak * 0.90).astype(np.float32)
 
 
+def _to_stereo_float32(wav_path: Path) -> Tuple[int, np.ndarray]:
+    """Read a WAV file into normalized float32 stereo shape (N, 2)."""
+    sr, data = wavfile.read(str(wav_path))
+    if np.issubdtype(data.dtype, np.integer):
+        max_val = float(np.iinfo(data.dtype).max)
+        arr = data.astype(np.float32) / max_val
+    else:
+        arr = data.astype(np.float32)
+    if arr.ndim == 1:
+        arr = np.stack([arr, arr], axis=1)
+    elif arr.shape[1] > 2:
+        arr = arr[:, :2]
+    return sr, arr
+
+
+def _render_single_track_fluidsynth(
+    fluidsynth_bin: str,
+    midi_path: Path,
+    sf2_path: Path,
+    wav_path: Path,
+    sample_rate: int = 44100,
+) -> bool:
+    """Render one MIDI file with FluidSynth into a WAV file."""
+    cmd = [
+        fluidsynth_bin,
+        "-ni",
+        "-g",
+        "0.75",
+        "-F",
+        str(wav_path),
+        "-r",
+        str(sample_rate),
+        str(sf2_path),
+        str(midi_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    return res.returncode == 0 and wav_path.exists() and wav_path.stat().st_size > 1024
+
+
 def _karplus_strong_pluck(freq: float, dur_sec: float, sr: int = 44100, decay: float = 0.996) -> np.ndarray:
     """Synthesize a plucked Guzheng-like string tone via Karplus-Strong algorithm."""
     n_samples = max(1, int(dur_sec * sr))
@@ -226,7 +371,6 @@ def _karplus_strong_pluck(freq: float, dur_sec: float, sr: int = 44100, decay: f
         out[i] = val
         buf[idx] = 0.5 * decay * (val + buf[nxt])
 
-    # Soft attack and release envelope
     fade_in = min(int(0.008 * sr), n_samples // 4)
     fade_out = min(int(0.04 * sr), n_samples // 2)
     if fade_in > 1:
@@ -273,48 +417,144 @@ def render_abc_to_audio(
     lead_instrument: str = "竹笛",
     add_accompaniment: bool = True,
     sf2_path: Optional[str] = None,
+    soundfont_dir: Optional[Path] = None,
     add_reverb: bool = True,
+    use_expression: bool = True,
     sample_rate: int = 44100,
 ) -> Dict:
-    """Full pipeline: ABC -> MIDI -> WAV (FluidSynth SF2 if available, else NumPy fallback)."""
+    """Full V2 pipeline: ABC -> expressive per-track MIDI -> dedicated Chinese SF2 WAV mix."""
     output_dir.mkdir(parents=True, exist_ok=True)
     midi_path = output_dir / f"{basename}.mid"
     wav_path = output_dir / f"{basename}.wav"
 
-    _, analysis_dict = abc_to_midi(
+    lead_part, accomp_part, analysis_dict, _, _ = _extract_parts_from_abc(
         abc_text=abc_text,
-        output_midi=midi_path,
         lead_instrument=lead_instrument,
         add_accompaniment=add_accompaniment,
     )
+    pentatonic_pcs = sorted({(analysis_dict["gong_pc"] + off) % 12 for off in PENTATONIC_OFFSETS})
 
     fluidsynth_bin = shutil.which("fluidsynth")
-    resolved_sf2 = find_soundfont(sf2_path)
+    gm_fallback_sf2 = find_soundfont(sf2_path)
+    lead_sf2, lead_is_dedicated = resolve_instrument_soundfont(
+        lead_instrument, soundfont_dir=soundfont_dir, fallback_gm_sf2=gm_fallback_sf2
+    )
+    acc_sf2, acc_is_dedicated = resolve_instrument_soundfont(
+        "古筝", soundfont_dir=soundfont_dir, fallback_gm_sf2=gm_fallback_sf2
+    )
+
     backend = "fallback_karplus_strong"
 
-    if fluidsynth_bin and resolved_sf2 is not None:
-        cmd = [
-            fluidsynth_bin,
-            "-ni",
-            "-F",
-            str(wav_path),
-            "-r",
-            str(sample_rate),
-            str(resolved_sf2),
-            str(midi_path),
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode == 0 and wav_path.exists() and wav_path.stat().st_size > 1024:
-            backend = f"fluidsynth:{resolved_sf2.name}"
-            if add_reverb:
-                sr, data = wavfile.read(str(wav_path))
-                audio_f = data.astype(np.float32) / 32768.0
-                processed = _apply_simple_hall_reverb(audio_f, sr=sr, wet=0.18)
-                wavfile.write(str(wav_path), sr, np.clip(processed * 32767.0, -32768, 32767).astype(np.int16))
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        raw_lead_mid = tmp_dir / "lead_raw.mid"
+        s_lead = stream.Score()
+        s_lead.insert(0.0, lead_part)
+        s_lead.write("midi", fp=str(raw_lead_mid))
+
+        # 1) Create expressive lead MIDI (one for GM/DAW export, one with program=0 if dedicated SF2)
+        if use_expression and HAS_MIDO_EXPRESSION:
+            lead_export_mid = enhance_midi_with_chinese_expression(
+                raw_lead_mid,
+                tmp_dir / "lead_export.mid",
+                instrument=lead_instrument,
+                pentatonic_pcs=pentatonic_pcs,
+                is_accompaniment=False,
+                program_override=None,
+            )
+            lead_render_mid = enhance_midi_with_chinese_expression(
+                raw_lead_mid,
+                tmp_dir / "lead_render.mid",
+                instrument=lead_instrument,
+                pentatonic_pcs=pentatonic_pcs,
+                is_accompaniment=False,
+                program_override=0 if lead_is_dedicated else None,
+            )
+        else:
+            lead_export_mid = raw_lead_mid
+            lead_render_mid = raw_lead_mid
+
+        # 2) Create expressive accompaniment MIDI if enabled
+        acc_export_mid: Optional[Path] = None
+        acc_render_mid: Optional[Path] = None
+        if accomp_part is not None:
+            raw_acc_mid = tmp_dir / "acc_raw.mid"
+            s_acc = stream.Score()
+            s_acc.insert(0.0, accomp_part)
+            s_acc.write("midi", fp=str(raw_acc_mid))
+            if use_expression and HAS_MIDO_EXPRESSION:
+                acc_export_mid = enhance_midi_with_chinese_expression(
+                    raw_acc_mid,
+                    tmp_dir / "acc_export.mid",
+                    instrument="古筝",
+                    pentatonic_pcs=pentatonic_pcs,
+                    is_accompaniment=True,
+                    program_override=None,
+                )
+                acc_render_mid = enhance_midi_with_chinese_expression(
+                    raw_acc_mid,
+                    tmp_dir / "acc_render.mid",
+                    instrument="古筝",
+                    pentatonic_pcs=pentatonic_pcs,
+                    is_accompaniment=True,
+                    program_override=0 if acc_is_dedicated else None,
+                )
+            else:
+                acc_export_mid = raw_acc_mid
+                acc_render_mid = raw_acc_mid
+
+        # Save combined expressive MIDI for user download / DAW import
+        _merge_midi_files(lead_export_mid, acc_export_mid, midi_path)
+
+        # 3) Per-track FluidSynth rendering & stereo acoustic mixing
+        if fluidsynth_bin and lead_sf2 is not None:
+            lead_wav = tmp_dir / "lead.wav"
+            lead_ok = _render_single_track_fluidsynth(
+                fluidsynth_bin, lead_render_mid, lead_sf2, lead_wav, sample_rate=sample_rate
+            )
+            if lead_ok:
+                sr, lead_audio = _to_stereo_float32(lead_wav)
+                # Normalize lead stem before mixing so different SF2 levels stay balanced
+                lead_peak = float(np.max(np.abs(lead_audio))) + 1e-6
+                lead_audio = (lead_audio / lead_peak) * 0.85
+
+                mixed = lead_audio
+                sf2_used = [lead_sf2.name]
+
+                if acc_render_mid is not None and acc_sf2 is not None:
+                    acc_wav = tmp_dir / "acc.wav"
+                    acc_ok = _render_single_track_fluidsynth(
+                        fluidsynth_bin, acc_render_mid, acc_sf2, acc_wav, sample_rate=sr
+                    )
+                    if acc_ok:
+                        _, acc_audio = _to_stereo_float32(acc_wav)
+                        acc_peak = float(np.max(np.abs(acc_audio))) + 1e-6
+                        acc_audio = (acc_audio / acc_peak) * 0.36
+                        # Gentle stereo pan: lead slightly right, Guzheng slightly left
+                        lead_pan = np.stack([lead_audio[:, 0] * 0.94, lead_audio[:, 1] * 1.00], axis=1)
+                        acc_pan = np.stack([acc_audio[:, 0] * 1.00, acc_audio[:, 1] * 0.82], axis=1)
+                        max_len = max(len(lead_pan), len(acc_pan))
+                        mixed = np.zeros((max_len, 2), dtype=np.float32)
+                        mixed[: len(lead_pan)] += lead_pan
+                        mixed[: len(acc_pan)] += acc_pan
+                        if acc_sf2.name not in sf2_used:
+                            sf2_used.append(acc_sf2.name)
+
+                mixed = _apply_chinese_acoustic_eq(mixed, sr=sr)
+                if add_reverb:
+                    mixed = _apply_simple_hall_reverb(mixed, sr=sr, wet=0.20)
+                else:
+                    peak = float(np.max(np.abs(mixed))) + 1e-6
+                    mixed = (mixed / peak * 0.90).astype(np.float32)
+
+                pcm16 = np.clip(mixed * 32767.0, -32768, 32767).astype(np.int16)
+                wavfile.write(str(wav_path), sr, pcm16)
+                expr_tag = "+expr" if (use_expression and HAS_MIDO_EXPRESSION) else ""
+                backend = f"fluidsynth:{'+'.join(sf2_used)}{expr_tag}"
+            else:
+                _fallback_synthesize_score_wav(abc_text, wav_path, sr=sample_rate)
         else:
             _fallback_synthesize_score_wav(abc_text, wav_path, sr=sample_rate)
-    else:
-        _fallback_synthesize_score_wav(abc_text, wav_path, sr=sample_rate)
 
     return {
         "midi_path": str(midi_path),

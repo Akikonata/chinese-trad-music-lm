@@ -141,3 +141,29 @@ def test_eval_metrics_scoring() -> None:
     assert report["avg_pentatonic_purity"] >= 0.99
     assert report["mode_compliance_rate"] == 1.0
     assert report["meter_compliance_rate"] == 1.0
+
+
+def test_chinese_expression_engine_injects_articulations(tmp_path: Path) -> None:
+    import mido
+    from src.audio_renderer import abc_to_midi
+
+    # Erhu should inject pitch-bend slides, CC1 vibrato, and CC11 expression
+    erhu_mid = tmp_path / "erhu_expr.mid"
+    abc_to_midi(SAMPLE_ZHI_ABC, erhu_mid, lead_instrument="二胡", add_accompaniment=False, use_expression=True)
+    m_erhu = mido.MidiFile(str(erhu_mid))
+    erhu_msgs = [msg for tr in m_erhu.tracks for msg in tr]
+    assert any(msg.type == "pitchwheel" and msg.pitch != 0 for msg in erhu_msgs), "Erhu missing pitch-bend slides"
+    assert any(msg.type == "control_change" and msg.control == 1 and msg.value > 0 for msg in erhu_msgs), "Erhu missing CC1 vibrato"
+    assert any(msg.type == "control_change" and msg.control == 11 for msg in erhu_msgs), "Erhu missing CC11 bow dynamics"
+
+    # Guzheng should inject pentatonic glissando (extra opening notes) and CC64 sustain
+    gz_plain = tmp_path / "gz_plain.mid"
+    gz_expr = tmp_path / "gz_expr.mid"
+    abc_to_midi(SAMPLE_ZHI_ABC, gz_plain, lead_instrument="古筝", add_accompaniment=False, use_expression=False)
+    abc_to_midi(SAMPLE_ZHI_ABC, gz_expr, lead_instrument="古筝", add_accompaniment=False, use_expression=True)
+    n_plain = sum(1 for tr in mido.MidiFile(str(gz_plain)).tracks for m in tr if m.type == "note_on" and m.velocity > 0)
+    n_expr = sum(1 for tr in mido.MidiFile(str(gz_expr)).tracks for m in tr if m.type == "note_on" and m.velocity > 0)
+    gz_msgs = [msg for tr in mido.MidiFile(str(gz_expr)).tracks for msg in tr]
+    assert n_expr > n_plain, "Guzheng expression should add pentatonic glissando / Yaozhi notes"
+    assert any(msg.type == "control_change" and msg.control == 64 and msg.value > 0 for msg in gz_msgs), "Guzheng missing CC64 sustain"
+
