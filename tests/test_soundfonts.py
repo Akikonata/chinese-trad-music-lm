@@ -132,3 +132,37 @@ def test_choppy_soundfonts_excluded_and_qudi_pitch_range_clamped(tmp_path):
     on_notes = [m.note for t in rendered.tracks for m in t if m.type == 'note_on' and m.velocity > 0]
     assert on_notes == [67, 72, 72]
 
+
+def test_neural_timbre_prompt_and_wav_preprocessing(tmp_path):
+    import numpy as np
+    from scipy.io import wavfile
+    from src.neural_timbre import (
+        MUSICGEN_TARGET_SR,
+        build_musicgen_chinese_prompt,
+        load_melody_wav_mono,
+    )
+
+    prompt = build_musicgen_chinese_prompt(
+        lead_instrument='二胡',
+        region='西北',
+        mood='舒缓悠扬',
+        add_accompaniment=True,
+    )
+    assert 'erhu' in prompt.lower()
+    assert 'guzheng' in prompt.lower()
+    assert 'pentatonic' in prompt.lower()
+
+    # Stereo 44.1kHz -> resampled mono 32kHz, capped at max_seconds
+    sr_in = 44100
+    t = np.linspace(0, 2.0, sr_in * 2, endpoint=False)
+    stereo = np.stack([np.sin(2 * np.pi * 440 * t), np.sin(2 * np.pi * 440 * t)], axis=1)
+    wav_in = tmp_path / 'dry.wav'
+    wavfile.write(str(wav_in), sr_in, (stereo * 20000).astype(np.int16))
+
+    mono, sr_out, dur = load_melody_wav_mono(wav_in, target_sr=MUSICGEN_TARGET_SR, max_seconds=1.5)
+    assert sr_out == MUSICGEN_TARGET_SR
+    assert mono.ndim == 1
+    assert abs(len(mono) - int(1.5 * MUSICGEN_TARGET_SR)) <= 2
+    assert abs(dur - 1.5) < 0.05
+
+
