@@ -107,3 +107,28 @@ def test_fast_reverb_matches_dense_feedback_filter(shape):
     denominator[0], denominator[-1] = 1, -decay
     expected = lfilter(np.array([1], dtype=np.float32), denominator, audio, axis=0)
     np.testing.assert_allclose(_feedback_comb(audio, delay, decay), expected, atol=1e-6)
+
+
+def test_choppy_soundfonts_excluded_and_qudi_pitch_range_clamped(tmp_path):
+    assert 'pipa' not in sf.CHINESE_SF2_CATALOG
+    assert 'erhu' not in sf.CHINESE_SF2_CATALOG
+    assert sf.get_soundfont_pitch_range(Path('PattingtheStar_Qudi.sf2')) == (62, 81)
+
+    sf2 = tmp_path / 'PattingtheStar_Qudi.sf2'
+    sf2.write_bytes(fixture_sf2(0, 0))
+    source, target = tmp_path / 'low_export.mid', tmp_path / 'low_render.mid'
+    midi = mido.MidiFile()
+    midi.tracks.append(mido.MidiTrack([
+        mido.Message('note_on', channel=0, note=55, velocity=90, time=0),   # G3 -> G4 (67)
+        mido.Message('note_off', channel=0, note=55, time=240),
+        mido.Message('note_on', channel=0, note=60, velocity=90, time=0),   # C4 -> C5 (72)
+        mido.Message('note_off', channel=0, note=60, time=240),
+        mido.Message('note_on', channel=0, note=84, velocity=90, time=0),   # C6 -> C5 (72)
+        mido.Message('note_off', channel=0, note=84, time=240),
+    ]))
+    midi.save(source)
+    _midi_for_soundfont(source, target, sf2, pitch_range=(62, 81))
+    rendered = mido.MidiFile(target)
+    on_notes = [m.note for t in rendered.tracks for m in t if m.type == 'note_on' and m.velocity > 0]
+    assert on_notes == [67, 72, 72]
+

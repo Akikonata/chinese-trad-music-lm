@@ -17,16 +17,13 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 # Upstream URLs; availability and licensing must be checked at the source.
+# Note: MFA_Pipa.sf2 (excessive decay gaps ~16-18%) and Voice_Erhu.sf2
+# (vocal imitation with choppy cuts) were removed after continuity audits.
 CHINESE_SF2_CATALOG: Dict[str, Dict[str, str]] = {
     "guzheng": {
         "filename": "OLPC_Guzheng.sf2",
         "url": "https://musical-artifacts.com/artifacts/3077/OLPC_Guzheng.sf2",
         "label": "OLPC Guzheng (古筝专用)",
-    },
-    "pipa": {
-        "filename": "MFA_Pipa.sf2",
-        "url": "https://musical-artifacts.com/artifacts/3060/MFA_Pipa.sf2",
-        "label": "MFA Pipa (琵琶专用)",
     },
     "dizi": {
         "filename": "PattingtheStar_Qudi.sf2",
@@ -38,28 +35,31 @@ CHINESE_SF2_CATALOG: Dict[str, Dict[str, str]] = {
         "url": "https://musical-artifacts.com/artifacts/3058/FS_Dizi_Flute.sf2",
         "label": "FS Dizi Flute (竹笛备选)",
     },
-    "erhu": {
-        "filename": "Voice_Erhu.sf2",
-        "url": "https://musical-artifacts.com/artifacts/9168/Voice_Erhu.sf2",
-        "label": "Voice Erhu (人声仿二胡，非真实二胡采样)",
-    },
+}
+
+# Measured playable MIDI note ranges (inclusive) for dedicated SF2 files.
+# Notes outside these ranges are silent in the sample bank and should be
+# octave-folded before rendering so melodies never drop out mid-phrase.
+SOUNDFONT_PLAYABLE_RANGES: Dict[str, Tuple[int, int]] = {
+    "PattingtheStar_Qudi.sf2": (62, 81),  # D4..A5 (<=60 and >=82 are silent)
+    "OLPC_Guzheng.sf2": (48, 84),         # C3..C6
 }
 
 # Map Chinese instrument names to dedicated SF2 catalog keys (in priority order)
 INSTRUMENT_TO_SF2_KEYS: Dict[str, List[str]] = {
     "古筝": ["guzheng"],
     "古琴": ["guzheng"],
-    "扬琴": ["guzheng", "pipa"],
-    "琵琶": ["pipa"],
+    "扬琴": ["guzheng"],
     "竹笛": ["dizi", "dizi_alt"],
     "笛子": ["dizi", "dizi_alt"],
     "箫": ["dizi", "dizi_alt"],
     "葫芦丝": ["dizi", "dizi_alt"],
-    "二胡": ["erhu"],
-    "板胡": ["erhu"],
-    "高胡": ["erhu"],
-    "马头琴": ["erhu"],
 }
+
+
+def get_soundfont_pitch_range(path: Path) -> Optional[Tuple[int, int]]:
+    """Return the verified playable MIDI pitch range (lo, hi) for a known SF2."""
+    return SOUNDFONT_PLAYABLE_RANGES.get(Path(path).name)
 
 DEFAULT_SOUNDFONT_DIRS: List[Path] = [
     Path("/content/drive/MyDrive/zh_music_lm/soundfonts"),
@@ -152,7 +152,7 @@ def download_chinese_soundfonts(
     user-approved alternate direct URLs. Valid local files never need a network.
     """
     target_dir.mkdir(parents=True, exist_ok=True)
-    selected = ["guzheng", "pipa", "dizi", "erhu"] if keys is None else keys
+    selected = ["guzheng", "dizi"] if keys is None else keys
     results: Dict[str, str] = {}
 
     for key in selected:

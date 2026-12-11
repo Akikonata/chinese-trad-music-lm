@@ -30,7 +30,11 @@ from src.music_theory_zh import (
     analyze_chinese_mode,
     validate_abc,
 )
-from src.soundfont_manager import resolve_instrument_soundfont, select_soundfont_preset
+from src.soundfont_manager import (
+    get_soundfont_pitch_range,
+    resolve_instrument_soundfont,
+    select_soundfont_preset,
+)
 
 try:
     import mido
@@ -369,8 +373,23 @@ def _render_single_track_fluidsynth(
     return bool(audio.size and np.isfinite(audio).all() and np.max(np.abs(audio)) > 1e-5)
 
 
-def _midi_for_soundfont(midi_path: Path, output_path: Path, sf2_path: Path) -> Path:
-    """Select the real SF2 preset without changing the GM/DAW export MIDI."""
+def _fold_pitch_to_range(pitch: int, lo: int, hi: int) -> int:
+    """Shift a MIDI pitch by octaves into [lo, hi] so it stays in the SF2 key range."""
+    p = pitch
+    while p < lo and p + 12 <= 127:
+        p += 12
+    while p > hi and p - 12 >= 0:
+        p -= 12
+    return max(lo, min(hi, p))
+
+
+def _midi_for_soundfont(
+    midi_path: Path,
+    output_path: Path,
+    sf2_path: Path,
+    pitch_range: Optional[Tuple[int, int]] = None,
+) -> Path:
+    """Select the real SF2 preset (and optional octave range clamp) without altering export MIDI."""
     import mido
 
     bank, program, _ = select_soundfont_preset(sf2_path)
@@ -391,7 +410,10 @@ def _midi_for_soundfont(midi_path: Path, output_path: Path, sf2_path: Path) -> P
             if msg.type == "program_change" or (msg.type == "control_change" and msg.control in (0, 32)):
                 pending_time += msg.time
                 continue
-            rewritten.append(msg.copy(time=msg.time + pending_time))
+            new_msg = msg.copy(time=msg.time + pending_time)
+            if pitch_range is not None and new_msg.type in ("note_on", "note_off"):
+                new_msg = new_msg.copy(note=_fold_pitch_to_range(new_msg.note, pitch_range[0], pitch_range[1]))
+            rewritten.append(new_msg)
             pending_time = 0
         if pending_time:
             rewritten.append(mido.MetaMessage("end_of_track", time=pending_time))
@@ -545,11 +567,21 @@ def render_abc_to_audio(
         # Save combined expressive MIDI for user download / DAW import
         _merge_midi_files(lead_export_mid, acc_export_mid, midi_path)
 
-        # Apply actual bank/program even when expression is disabled.
+        # Apply actual bank/program and verified playable pitch range even when expression is disabled.
         if lead_is_dedicated:
-            lead_render_mid = _midi_for_soundfont(lead_export_mid, tmp_dir / "lead_sf2.mid", lead_sf2)
+            lead_render_mid = _midi_for_soundfont(
+                lead_export_mid,
+                tmp_dir / "lead_sf2.mid",
+                lead_sf2,
+                pitch_range=get_soundfont_pitch_range(lead_sf2),
+            )
         if acc_is_dedicated and acc_export_mid is not None:
-            acc_render_mid = _midi_for_soundfont(acc_export_mid, tmp_dir / "acc_sf2.mid", acc_sf2)
+            acc_render_mid = _midi_for_soundfont(
+                acc_export_mid,
+                tmp_dir / "acc_sf2.mid",
+                acc_sf2,
+                pitch_range=get_soundfont_pitch_range(acc_sf2),
+            )
 
         # 3) Per-track FluidSynth rendering & stereo acoustic mixing
         if fluidsynth_bin and lead_sf2 is not None:
